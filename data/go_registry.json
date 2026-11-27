@@ -1,0 +1,26 @@
+{
+  "collection_name": "rdpr_go_2026",
+  "embedding_model": "BAAI/bge-small-en-v1.5",
+  "embedding_dimension": 384,
+  "chunk_size": 800,
+  "chunk_overlap": 150,
+  "last_updated": "2026-11-27T07:29:52.143334+00:00",
+  "total_documents": 1,
+  "total_chunks": 10,
+  "documents": [
+    {
+      "file_name": "rd_e_ms_108_2026.pdf",
+      "go_number": "G.O. (Ms.) No. 108",
+      "department": "Rural Development and Panchayat Raj (CGS-2) Department",
+      "go_date": "09.06.2026",
+      "subject": "Schemes — Centrally Sponsored Schemes — Pradhan Mantri Janjati Adivasi Nyaya Maha Abhiyan (PM-JANMAN) - PM-JANMAN (2025-26) Batch-| — Construction of 4 roads to a",
+      "pages": 4,
+      "chunks": 10,
+      "extraction_methods": [
+        "ocr_300dpi"
+      ],
+      "processed_text_file": "data/processed/rd_e_ms_108_2026.txt",
+      "indexed_at": "2026-11-27T07:29:52.142124+00:00"
+    }
+  ]
+}
