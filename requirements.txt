@@ -1,8 +1,10 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+
 streamlit==1.41.1
 qdrant-client==1.12.2
 sentence-transformers==3.3.1
 transformers==4.47.1
-torch==2.5.1
+torch==2.5.1+cpu
 accelerate==1.2.1
 pymupdf==1.25.1
 pytesseract==0.3.13

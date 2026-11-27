@@ -115,7 +115,8 @@ You can also upload and index new G.O. PDFs directly from the sidebar inside the
 2. Push this repository to GitHub.
 3. In [Streamlit Community Cloud](https://share.streamlit.io/), create a new app:
    - **Main file path:** `app/app.py`
-   - Streamlit automatically installs `packages.txt` (`tesseract-ocr`, `tesseract-ocr-eng`, `tesseract-ocr-tam`) and `requirements.txt`.
+   - Click **Advanced settings...** and set **Python version** to **`3.12`** (or `3.11`; Streamlit Cloud ignores `.python-version` and defaults to newer Python versions if not set here).
+   - Streamlit automatically installs `packages.txt` (`tesseract-ocr`, `tesseract-ocr-eng`, `tesseract-ocr-tam`) and the CPU-only PyTorch wheels from `requirements.txt`.
 4. For 1 GB free-tier containers, select `Qwen/Qwen2.5-0.5B-Instruct` in the sidebar (or set environment variable `RSA_LLM_MODEL=Qwen/Qwen2.5-0.5B-Instruct`).
 
 ### Option B: Hugging Face Spaces (Streamlit SDK)
