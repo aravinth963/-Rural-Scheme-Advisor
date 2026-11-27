@@ -24,6 +24,7 @@ from src.ingest import (
     COLLECTION_NAME,
     EMBEDDING_MODEL_NAME,
     QDRANT_DB_DIR,
+    QDRANT_LOCK,
     LocalEmbedder,
     load_embedder,
 )
@@ -112,10 +113,13 @@ def get_default_llm_model() -> str:
 
 
 def load_qdrant_client(qdrant_dir: Path = QDRANT_DB_DIR) -> QdrantClient:
-    """Open local persistent Qdrant storage."""
+    """Open local persistent Qdrant storage (thread-safe for Streamlit)."""
     qdrant_dir = Path(qdrant_dir)
     qdrant_dir.mkdir(parents=True, exist_ok=True)
-    return QdrantClient(path=str(qdrant_dir))
+    return QdrantClient(
+        path=str(qdrant_dir),
+        force_disable_check_same_thread=True,
+    )
 
 
 def load_llm_pipeline(
@@ -189,11 +193,12 @@ def collection_has_points(
 ) -> bool:
     """Return True if the target Qdrant collection exists and has indexed vectors."""
     try:
-        collections = {c.name for c in client.get_collections().collections}
-        if collection_name not in collections:
-            return False
-        count_res = client.count(collection_name=collection_name, exact=True)
-        return int(count_res.count) > 0
+        with QDRANT_LOCK:
+            collections = {c.name for c in client.get_collections().collections}
+            if collection_name not in collections:
+                return False
+            count_res = client.count(collection_name=collection_name, exact=True)
+            return int(count_res.count) > 0
     except Exception as exc:
         logger.warning("Could not inspect Qdrant collection '%s': %s", collection_name, exc)
         return False
@@ -223,23 +228,24 @@ def retrieve_chunks(
         department=department,
     )
 
-    if hasattr(qdrant_client, "query_points"):
-        response = qdrant_client.query_points(
-            collection_name=collection_name,
-            query=query_vector,
-            query_filter=query_filter,
-            limit=top_k,
-            with_payload=True,
-        )
-        points = response.points
-    else:
-        points = qdrant_client.search(
-            collection_name=collection_name,
-            query_vector=query_vector,
-            query_filter=query_filter,
-            limit=top_k,
-            with_payload=True,
-        )
+    with QDRANT_LOCK:
+        if hasattr(qdrant_client, "query_points"):
+            response = qdrant_client.query_points(
+                collection_name=collection_name,
+                query=query_vector,
+                query_filter=query_filter,
+                limit=top_k,
+                with_payload=True,
+            )
+            points = response.points
+        else:
+            points = qdrant_client.search(
+                collection_name=collection_name,
+                query_vector=query_vector,
+                query_filter=query_filter,
+                limit=top_k,
+                with_payload=True,
+            )
 
     results: List[RetrievedChunk] = []
     for hit in points:

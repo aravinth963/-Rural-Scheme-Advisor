@@ -12,6 +12,9 @@ import json
 import logging
 import math
 import shutil
+import sqlite3
+import tempfile
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +26,7 @@ from qdrant_client.models import (
     FieldCondition,
     Filter,
     MatchValue,
+    PointIdsList,
     PointStruct,
     VectorParams,
 )
@@ -51,6 +55,67 @@ EMBEDDING_DIM = 384
 CHUNK_SIZE = 800
 CHUNK_OVERLAP = 150
 DEFAULT_SEPARATORS: Tuple[str, ...] = ("\n\n", "\n", ". ", " ", "")
+
+QDRANT_LOCK = threading.RLock()
+
+
+def _is_sqlite_writable(qdrant_dir: Path) -> bool:
+    """Return True if SQLite files inside `qdrant_dir` can be written and committed."""
+    if "/mount/src/" in str(qdrant_dir).replace("\\", "/"):
+        return False
+    probe_dir = qdrant_dir / ".write_probe"
+    probe_db = probe_dir / "probe.sqlite"
+    try:
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(probe_db))
+        con.execute("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)")
+        con.execute("INSERT OR REPLACE INTO t VALUES (1)")
+        con.execute("DELETE FROM t WHERE id = 1")
+        con.commit()
+        con.close()
+        return True
+    except (OSError, sqlite3.Error):
+        return False
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
+def get_runtime_data_paths() -> Tuple[Path, Path, Path, Path]:
+    """Return writable `(raw_pdf_dir, processed_dir, qdrant_dir, registry_path)`.
+
+    Locally, uses `data/` directly. On read-only or `/mount/src/` cloud hosts
+    (like Streamlit Community Cloud), mirrors the pre-indexed `data/` seed into
+    a writable `/tmp` workspace (excluding `.lock` files) so uploads and SQLite
+    writes succeed reliably without lock/permission errors.
+    """
+    if _is_sqlite_writable(QDRANT_DB_DIR):
+        return RAW_PDF_DIR, PROCESSED_DIR, QDRANT_DB_DIR, REGISTRY_PATH
+
+    runtime_root = Path(tempfile.gettempdir()) / "rural_scheme_advisor_data"
+    rt_raw = runtime_root / "raw_pdfs"
+    rt_proc = runtime_root / "processed"
+    rt_qdrant = runtime_root / "qdrant_db"
+    rt_registry = runtime_root / "go_registry.json"
+
+    with QDRANT_LOCK:
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        rt_raw.mkdir(parents=True, exist_ok=True)
+        rt_proc.mkdir(parents=True, exist_ok=True)
+
+        if not rt_qdrant.exists():
+            if QDRANT_DB_DIR.exists():
+                shutil.copytree(
+                    QDRANT_DB_DIR,
+                    rt_qdrant,
+                    ignore=shutil.ignore_patterns(".lock", "*.lock"),
+                )
+            else:
+                rt_qdrant.mkdir(parents=True, exist_ok=True)
+
+        if not rt_registry.exists() and REGISTRY_PATH.exists():
+            shutil.copy2(REGISTRY_PATH, rt_registry)
+
+    return rt_raw, rt_proc, rt_qdrant, rt_registry
 
 
 class LocalEmbedder:
@@ -253,12 +318,13 @@ def ensure_qdrant_collection(
     vector_size: int = EMBEDDING_DIM,
 ) -> None:
     """Create the Qdrant collection with Cosine similarity if missing."""
-    existing = {c.name for c in client.get_collections().collections}
-    if collection_name not in existing:
-        client.create_collection(
-            collection_name=collection_name,
-            vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
-        )
+    with QDRANT_LOCK:
+        existing = {c.name for c in client.get_collections().collections}
+        if collection_name not in existing:
+            client.create_collection(
+                collection_name=collection_name,
+                vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+            )
 
 
 def _delete_existing_file_points(
@@ -267,12 +333,32 @@ def _delete_existing_file_points(
     file_name: str,
 ) -> None:
     """Remove previously indexed chunks for a file before re-upserting."""
-    client.delete(
-        collection_name=collection_name,
-        points_selector=Filter(
-            must=[FieldCondition(key="file_name", match=MatchValue(value=file_name))]
-        ),
+    file_filter = Filter(
+        must=[FieldCondition(key="file_name", match=MatchValue(value=file_name))]
     )
+    with QDRANT_LOCK:
+        existing_ids: List[Any] = []
+        next_offset = None
+        while True:
+            records, next_offset = client.scroll(
+                collection_name=collection_name,
+                scroll_filter=file_filter,
+                limit=256,
+                offset=next_offset,
+                with_payload=False,
+                with_vectors=False,
+            )
+            existing_ids.extend(r.id for r in records)
+            if next_offset is None or not records:
+                break
+
+        if not existing_ids:
+            return
+
+        client.delete(
+            collection_name=collection_name,
+            points_selector=PointIdsList(points=existing_ids),
+        )
 
 
 def load_registry(registry_path: Path = REGISTRY_PATH) -> Dict[str, Any]:
@@ -342,7 +428,10 @@ def ingest_single_pdf(
     own_client = qdrant_client is None
     if own_client:
         qdrant_dir.mkdir(parents=True, exist_ok=True)
-        qdrant_client = QdrantClient(path=str(qdrant_dir))
+        qdrant_client = QdrantClient(
+            path=str(qdrant_dir),
+            force_disable_check_same_thread=True,
+        )
 
     if embedder is None:
         embedder = load_embedder(EMBEDDING_MODEL_NAME)
@@ -371,7 +460,8 @@ def ingest_single_pdf(
                 )
                 for chunk, vector in zip(chunks, embeddings)
             ]
-            qdrant_client.upsert(collection_name=collection_name, points=points)
+            with QDRANT_LOCK:
+                qdrant_client.upsert(collection_name=collection_name, points=points)
 
         methods = sorted({p.extraction_method for p in document.pages})
         try:
@@ -429,7 +519,10 @@ def ingest_directory(
     own_client = qdrant_client is None
     if own_client:
         qdrant_dir.mkdir(parents=True, exist_ok=True)
-        qdrant_client = QdrantClient(path=str(qdrant_dir))
+        qdrant_client = QdrantClient(
+            path=str(qdrant_dir),
+            force_disable_check_same_thread=True,
+        )
 
     if embedder is None and pdf_files:
         embedder = load_embedder(EMBEDDING_MODEL_NAME)

@@ -20,3 +20,6 @@ Thumbs.db
 .cache/
 
 # Note: Do NOT ignore data/qdrant_db/ so pre-indexed vector databases can be deployed directly.
+# Only ignore runtime lock files inside Qdrant local storage.
+data/qdrant_db/.lock
+data/qdrant_db/**/.lock

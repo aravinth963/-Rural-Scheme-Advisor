@@ -16,9 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.ingest import (
     COLLECTION_NAME,
     EMBEDDING_MODEL_NAME,
-    QDRANT_DB_DIR,
-    RAW_PDF_DIR,
-    REGISTRY_PATH,
+    get_runtime_data_paths,
     ingest_single_pdf,
     load_embedder,
     load_registry,
@@ -107,8 +105,8 @@ st.markdown(
 
 
 @st.cache_resource(show_spinner="Connecting to local Qdrant vector store...")
-def get_qdrant_client():
-    return load_qdrant_client(QDRANT_DB_DIR)
+def get_qdrant_client(qdrant_dir_str: str):
+    return load_qdrant_client(Path(qdrant_dir_str))
 
 
 @st.cache_resource(show_spinner="Loading lightweight BAAI/bge-small-en-v1.5 embeddings...")
@@ -181,7 +179,10 @@ def main() -> None:
     if "pending_prompt" not in st.session_state:
         st.session_state.pending_prompt = None
 
-    registry = load_registry(REGISTRY_PATH)
+    runtime_raw_dir, runtime_proc_dir, runtime_qdrant_dir, runtime_registry_path = (
+        get_runtime_data_paths()
+    )
+    registry = load_registry(runtime_registry_path)
     docs = registry.get("documents", [])
 
     departments = sorted({d.get("department", "RDPR") for d in docs if d.get("department")})
@@ -261,17 +262,20 @@ def main() -> None:
         )
         force_ocr = st.checkbox("Force 300 DPI Tesseract OCR", value=False)
         if st.button("Process & Index Uploaded PDFs", use_container_width=True, disabled=not uploaded_files):
-            RAW_PDF_DIR.mkdir(parents=True, exist_ok=True)
-            qdrant_client = get_qdrant_client()
+            runtime_raw_dir.mkdir(parents=True, exist_ok=True)
+            qdrant_client = get_qdrant_client(str(runtime_qdrant_dir))
             embedder = get_embedder()
             with st.spinner("Running 300 DPI OCR, chunking, and Qdrant indexing..."):
                 for uploaded in uploaded_files:
-                    target_path = RAW_PDF_DIR / Path(uploaded.name).name
+                    target_path = runtime_raw_dir / Path(uploaded.name).name
                     target_path.write_bytes(uploaded.getbuffer())
                     ingest_single_pdf(
                         pdf_path=target_path,
                         embedder=embedder,
                         qdrant_client=qdrant_client,
+                        processed_dir=runtime_proc_dir,
+                        qdrant_dir=runtime_qdrant_dir,
+                        registry_path=runtime_registry_path,
                         force_ocr=force_ocr,
                     )
             st.success(f"Indexed {len(uploaded_files)} PDF(s) into local Qdrant.")
@@ -330,7 +334,7 @@ def main() -> None:
             st.markdown(prompt)
 
         with st.chat_message("assistant"):
-            qdrant_client = get_qdrant_client()
+            qdrant_client = get_qdrant_client(str(runtime_qdrant_dir))
             embedder = get_embedder()
             llm_pipe, active_model = get_llm(model_choice)
 
