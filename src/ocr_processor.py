@@ -161,7 +161,7 @@ def _extract_go_date(combined_text: str, file_name: str) -> str:
 def _extract_department(combined_text: str) -> str:
     """Extract RDPR department/wing label from G.O. text."""
     dept_match = re.search(
-        r"Rural\s+Development\s+(?:and|&)\s+Panchayat\s+Raj\s*(?:\([A-Za-z0-9.\-]+\))?\s*Department",
+        r"Rural\s+Development\s+(?:and|&)\s+Panchayat\s+Raj\s*(?:[\(\[][A-Za-z0-9.\-()]+[\)\]])?\s*Department",
         combined_text,
         flags=re.IGNORECASE,
     )

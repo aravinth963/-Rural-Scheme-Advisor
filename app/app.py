@@ -20,23 +20,25 @@ from src.ingest import (
     RAW_PDF_DIR,
     REGISTRY_PATH,
     ingest_single_pdf,
+    load_embedder,
     load_registry,
 )
 from src.rag_engine import (
+    EXTRACTIVE_MODE_NAME,
     FALLBACK_LLM_MODEL,
     PRIMARY_LLM_MODEL,
     RetrievedChunk,
     answer_query,
-    load_embedder,
     load_llm_pipeline,
     load_qdrant_client,
+    optional_llm_available,
 )
 
 SAMPLE_QUERIES = [
-    "What are the eligibility criteria and assistance amount under Kalaignar Kanavu Illam in 2026 G.O.s?",
-    "Summarize the 2026 MGNREGS wage rate and permissible rural infrastructure works.",
-    "What grants or fund allocation guidelines are issued for Village Panchayats?",
-    "List the key implementation timelines and monitoring officers mentioned in the G.O.",
+    "What is the Central and State share sanctioned under PM-JANMAN in G.O. (Ms.) No. 108?",
+    "Which districts and road works are covered under PM-JANMAN (2025-26) Batch-I?",
+    "What Head of Account and financial sanction details are specified in the 2026 G.O.?",
+    "Summarize the eligibility, grants, and implementation guidelines in the indexed G.O.s.",
 ]
 
 
@@ -104,17 +106,17 @@ st.markdown(
 )
 
 
-@st.cache_resource(show_spinner="Loading local Qdrant vector store...")
+@st.cache_resource(show_spinner="Connecting to local Qdrant vector store...")
 def get_qdrant_client():
     return load_qdrant_client(QDRANT_DB_DIR)
 
 
-@st.cache_resource(show_spinner="Loading BAAI/bge-small-en-v1.5 embedding model...")
+@st.cache_resource(show_spinner="Loading lightweight BAAI/bge-small-en-v1.5 embeddings...")
 def get_embedder():
-    return load_embedder(EMBEDDING_MODEL_NAME)
+    return load_embedder(EMBEDDING_MODEL_NAME, threads=2)
 
 
-@st.cache_resource(show_spinner="Loading local Hugging Face LLM (no API key needed)...")
+@st.cache_resource(show_spinner="Preparing response synthesizer...")
 def get_llm(model_name: str):
     return load_llm_pipeline(model_name=model_name, allow_fallback=True)
 
@@ -187,7 +189,7 @@ def main() -> None:
     file_names = sorted({d.get("file_name", "") for d in docs if d.get("file_name")})
 
     with st.sidebar:
-        st.header("Filter & Model Controls")
+        st.header("Filter & Retrieval Controls")
 
         selected_dept = st.selectbox(
             "Department",
@@ -214,12 +216,16 @@ def main() -> None:
         page_filter = int(page_filter_val) if page_filter_val > 0 else None
 
         st.divider()
-        st.subheader("RAG & Local LLM Settings")
+        st.subheader("RAG Settings")
+        model_options = [EXTRACTIVE_MODE_NAME]
+        if optional_llm_available():
+            model_options.extend([FALLBACK_LLM_MODEL, PRIMARY_LLM_MODEL])
+
         model_choice = st.selectbox(
-            "Hugging Face Local Model",
-            options=[PRIMARY_LLM_MODEL, FALLBACK_LLM_MODEL],
+            "Answer Engine",
+            options=model_options,
             index=0,
-            help="Use 0.5B for low-RAM CPU hosts (e.g., 1 GB - 2 GB free tier).",
+            help="Grounded Extractive RAG uses ~250-350 MB RAM with instant CPU responses.",
         )
         top_k = st.slider("Top-K Excerpts", min_value=1, max_value=8, value=4)
         score_threshold = st.slider(
@@ -283,9 +289,9 @@ def main() -> None:
             <p>Tamil Nadu Rural Development &amp; Panchayat Raj (RDPR) Department — 2026 Government Orders Assistant</p>
             <div class="badge-row">
                 <span class="tech-badge">Zero API Keys</span>
-                <span class="tech-badge">BAAI/bge-small-en-v1.5 (384-d)</span>
+                <span class="tech-badge">FastEmbed ONNX (BGE-small 384-d)</span>
                 <span class="tech-badge">Local Qdrant Cosine DB</span>
-                <span class="tech-badge">Qwen2.5 Local Instruct</span>
+                <span class="tech-badge">Low-RAM Cloud Ready</span>
                 <span class="tech-badge">300 DPI eng+tam OCR</span>
             </div>
         </div>
@@ -328,7 +334,7 @@ def main() -> None:
             embedder = get_embedder()
             llm_pipe, active_model = get_llm(model_choice)
 
-            with st.spinner("Searching 2026 G.O.s and generating grounded response..."):
+            with st.spinner("Searching 2026 G.O.s and synthesizing grounded response..."):
                 result = answer_query(
                     query=prompt,
                     embedder=embedder,
@@ -350,7 +356,7 @@ def main() -> None:
                 if result.filters_applied
                 else "None"
             )
-            meta_caption = f"Model: `{result.model_used}` | Active Filters: `{filter_summary}`"
+            meta_caption = f"Engine: `{result.model_used}` | Active Filters: `{filter_summary}`"
             st.caption(meta_caption)
             _render_citations(result.citations)
 

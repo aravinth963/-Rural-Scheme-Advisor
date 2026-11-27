@@ -1,42 +1,51 @@
-"""Retrieval-Augmented Generation (RAG) engine for Rural Scheme Advisor.
+"""Lightweight Retrieval-Augmented Generation (RAG) engine for Rural Scheme Advisor.
 
-Combines:
-- BAAI/bge-small-en-v1.5 dense embeddings (384-d, normalized)
+Designed for fast startup and low RAM (<350 MB) on free CPU cloud deployments:
+- BAAI/bge-small-en-v1.5 dense embeddings via FastEmbed ONNX (or ST fallback)
 - Local persistent Qdrant vector search with metadata payload filtering
-- Open, un-gated Hugging Face Qwen2.5 Instruct LLM via local transformers pipeline
-  (zero API keys or HF_TOKEN required)
+- Ultra-light query-focused grounded extractive synthesizer (zero PyTorch/API keys)
+  with optional local Hugging Face LLM support when transformers+torch are installed.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import torch
 from qdrant_client import QdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchValue
-from sentence_transformers import SentenceTransformer
-from transformers import AutoModelForCausalLM, AutoTokenizer, pipeline
 
-from src.ingest import COLLECTION_NAME, EMBEDDING_MODEL_NAME, QDRANT_DB_DIR
+from src.ingest import (
+    COLLECTION_NAME,
+    EMBEDDING_MODEL_NAME,
+    QDRANT_DB_DIR,
+    LocalEmbedder,
+    load_embedder,
+)
+from src.ocr_processor import format_chunk_prefix
 
 logger = logging.getLogger(__name__)
 
+EXTRACTIVE_MODE_NAME = "Grounded Extractive RAG (Zero-LLM)"
 PRIMARY_LLM_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 FALLBACK_LLM_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
-BGE_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: "
+
+STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have",
+    "in", "is", "it", "of", "on", "or", "that", "the", "to", "was", "were", "what",
+    "when", "where", "which", "who", "will", "with", "under", "about", "list",
+    "summarize", "issued", "government", "order", "orders", "scheme", "schemes",
+}
 
 SYSTEM_PROMPT = """You are the Rural Scheme Advisor, an official AI assistant for the Tamil Nadu Rural Development and Panchayat Raj (RDPR) Department.
 
 Answer the user's question strictly using ONLY the provided 2026 Government Order (G.O.) excerpts.
-Rules:
-1. Base every statement on facts explicitly present in the provided G.O. excerpts. Do not invent schemes, eligibility criteria, subsidy amounts, dates, or G.O. numbers.
-2. Cite sources inline using the exact bracketed format from the excerpts, such as [G.O. (Ms.) No. 42 | Page 1].
-3. If the provided excerpts do not contain enough information to answer the question, state clearly: "The indexed 2026 RDPR Government Orders do not contain sufficient information to answer this question." and mention what was checked.
-4. Keep the response clear, structured (bullet points when helpful), and concise for field officers and citizens."""
+Cite sources inline as [G.O. (Ms.) No. X | Page Y]. If insufficient information is present, say so clearly."""
 
 
 @dataclass
@@ -60,19 +69,22 @@ class RAGResponse:
 
     answer: str
     citations: List[RetrievedChunk] = field(default_factory=list)
-    model_used: str = PRIMARY_LLM_MODEL
+    model_used: str = EXTRACTIVE_MODE_NAME
     filters_applied: Dict[str, Any] = field(default_factory=dict)
     has_context: bool = False
 
 
+def optional_llm_available() -> bool:
+    """Return True only if both `transformers` and `torch` are installed."""
+    return (
+        importlib.util.find_spec("transformers") is not None
+        and importlib.util.find_spec("torch") is not None
+    )
+
+
 def get_default_llm_model() -> str:
-    """Return configured default LLM model name (env override supported)."""
-    return os.environ.get("RSA_LLM_MODEL", PRIMARY_LLM_MODEL)
-
-
-def load_embedder(model_name: str = EMBEDDING_MODEL_NAME) -> SentenceTransformer:
-    """Load the local sentence-transformers embedding model (no token required)."""
-    return SentenceTransformer(model_name)
+    """Return configured engine mode (defaults to lightweight extractive mode)."""
+    return os.environ.get("RSA_LLM_MODEL", EXTRACTIVE_MODE_NAME)
 
 
 def load_qdrant_client(qdrant_dir: Path = QDRANT_DB_DIR) -> QdrantClient:
@@ -86,12 +98,14 @@ def load_llm_pipeline(
     model_name: Optional[str] = None,
     allow_fallback: bool = True,
 ) -> Tuple[Any, str]:
-    """Load an open, un-gated local Hugging Face text-generation pipeline.
-
-    Falls back from `Qwen/Qwen2.5-1.5B-Instruct` to `Qwen/Qwen2.5-0.5B-Instruct`
-    if memory limits are hit on constrained CPU hosts.
-    """
+    """Optionally load a local Hugging Face pipeline if transformers+torch exist."""
     target_model = model_name or get_default_llm_model()
+    if target_model == EXTRACTIVE_MODE_NAME or not optional_llm_available():
+        return None, EXTRACTIVE_MODE_NAME
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer, pipeline
+
     candidates = [target_model]
     if allow_fallback and target_model != FALLBACK_LLM_MODEL:
         candidates.append(FALLBACK_LLM_MODEL)
@@ -102,26 +116,26 @@ def load_llm_pipeline(
 
     for candidate in candidates:
         try:
-            logger.info("Loading local Hugging Face model: %s", candidate)
+            logger.info("Loading optional local Hugging Face model: %s", candidate)
             tokenizer = AutoTokenizer.from_pretrained(candidate)
             model = AutoModelForCausalLM.from_pretrained(
                 candidate,
                 torch_dtype=dtype,
                 low_cpu_mem_usage=True,
             )
-            device = 0 if has_cuda else -1
             gen_pipe = pipeline(
                 task="text-generation",
                 model=model,
                 tokenizer=tokenizer,
-                device=device,
+                device=0 if has_cuda else -1,
             )
             return gen_pipe, candidate
         except (MemoryError, RuntimeError, OSError) as exc:
             last_error = exc
-            logger.warning("Failed to load %s (%s). Trying fallback if available.", candidate, exc)
+            logger.warning("Failed to load %s (%s).", candidate, exc)
 
-    raise RuntimeError(f"Unable to load any local Hugging Face LLM: {last_error}")
+    logger.warning("Falling back to extractive mode after LLM error: %s", last_error)
+    return None, EXTRACTIVE_MODE_NAME
 
 
 def build_qdrant_filter(
@@ -163,7 +177,7 @@ def collection_has_points(
 
 def retrieve_chunks(
     query: str,
-    embedder: SentenceTransformer,
+    embedder: LocalEmbedder,
     qdrant_client: QdrantClient,
     collection_name: str = COLLECTION_NAME,
     top_k: int = 4,
@@ -177,13 +191,7 @@ def retrieve_chunks(
     if not query.strip() or not collection_has_points(qdrant_client, collection_name):
         return []
 
-    formatted_query = f"{BGE_QUERY_INSTRUCTION}{query.strip()}"
-    query_vector = embedder.encode(
-        formatted_query,
-        normalize_embeddings=True,
-        show_progress_bar=False,
-    ).tolist()
-
+    query_vector = embedder.encode_query(query)
     query_filter = build_qdrant_filter(
         go_number=go_number,
         file_name=file_name,
@@ -232,91 +240,198 @@ def retrieve_chunks(
     return results
 
 
-def _build_prompt(tokenizer: Any, query: str, chunks: List[RetrievedChunk]) -> str:
-    """Format grounded context and user question using the model chat template."""
-    context_blocks = []
-    for idx, chunk in enumerate(chunks, start=1):
-        context_blocks.append(
-            f"--- Excerpt {idx} (File: {chunk.file_name}, Dept: {chunk.department}) ---\n"
-            f"{chunk.text}"
-        )
-    context_str = "\n\n".join(context_blocks)
+def _tokenize_keywords(text: str) -> set[str]:
+    tokens = re.findall(r"[A-Za-z0-9.\-/]{2,}", text.lower())
+    return {t for t in tokens if t not in STOPWORDS}
 
+
+_ABBREV_PATTERN = re.compile(
+    r"\b(G\.O|F\.No|No|Rs|Ms|Rt|Km|Dr|Smt|Thiru|Ref|Sub)\.",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_candidate_sentences(chunk: RetrievedChunk) -> List[str]:
+    """Normalize OCR line wraps inside paragraphs and split into clean statements."""
+    raw = (chunk.raw_chunk or chunk.text or "").strip()
+    raw = re.sub(r"^\[G\.O\.[^\]]+\]\s*", "", raw).strip()
+
+    paragraphs = re.split(r"\n{2,}", raw)
+    candidates: List[str] = []
+
+    for para in paragraphs:
+        flat = re.sub(r"\s*\n\s*", " ", para).strip()
+        flat = re.sub(r"\s{2,}", " ", flat)
+        if len(flat) < 40:
+            continue
+        if len(re.findall(r"[A-Za-z]{3,}", flat)) < 5:
+            continue
+
+        # Protect common G.O. abbreviations before splitting on sentence boundaries.
+        masked = _ABBREV_PATTERN.sub(lambda m: f"{m.group(1)}<DOT>", flat)
+        # Also protect decimal numbers / dates like 2.50 or 09.06.2026.
+        masked = re.sub(r"(\d)\.(\d)", r"\1<DOT>\2", masked)
+
+        pieces = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", masked)
+        for piece in pieces:
+            sent = piece.replace("<DOT>", ".").strip(" -|")
+            if len(sent) >= 45 and len(sent.split()) >= 6:
+                candidates.append(sent)
+
+    return candidates
+
+
+def _dot_product(a: List[float], b: List[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def synthesize_extractive_answer(
+    query: str,
+    chunks: List[RetrievedChunk],
+    embedder: Optional[LocalEmbedder] = None,
+    max_bullets: int = 5,
+) -> str:
+    """Build a crisp, zero-hallucination, citation-grounded answer without an LLM."""
+    if not chunks:
+        return (
+            "No matching 2026 RDPR Government Order excerpts were found for your query "
+            "and active sidebar filters. Try lowering the similarity threshold, clearing "
+            "filters, or indexing additional G.O. PDFs."
+        )
+
+    query_keywords = _tokenize_keywords(query)
+    scored_items: List[Tuple[float, str, RetrievedChunk]] = []
+
+    all_candidates: List[Tuple[str, RetrievedChunk]] = []
+    for chunk in chunks:
+        for sent in _extract_candidate_sentences(chunk):
+            all_candidates.append((sent, chunk))
+
+    if not all_candidates:
+        top = chunks[0]
+        cite = format_chunk_prefix(top.go_number, top.page)
+        snippet = re.sub(r"\s+", " ", top.raw_chunk).strip()[:450]
+        return f"**Summary {cite}:** {snippet}"
+
+    semantic_scores: List[float] = []
+    if embedder is not None:
+        query_vec = embedder.encode_query(query)
+        sent_vecs = embedder.encode_texts([s for s, _ in all_candidates], batch_size=16)
+        semantic_scores = [_dot_product(query_vec, sv) for sv in sent_vecs]
+    else:
+        semantic_scores = [c.score for _, c in all_candidates]
+
+    for (sent, chunk), sem_score in zip(all_candidates, semantic_scores):
+        sent_keywords = _tokenize_keywords(sent)
+        overlap = len(query_keywords & sent_keywords)
+        lexical_bonus = min(0.30, overlap / max(1, len(query_keywords)) * 0.30)
+        # Boost concrete facts (monetary figures, percentages, quantities, dates, G.O. refs).
+        fact_bonus = 0.06 if re.search(r"(?:Rs\.?|Crore|Lakh|Km|\d{2}\.\d{2}\.202\d)", sent, re.I) else 0.0
+        combined = (0.70 * sem_score) + (0.15 * chunk.score) + lexical_bonus + fact_bonus
+        scored_items.append((combined, sent, chunk))
+
+    scored_items.sort(key=lambda item: item[0], reverse=True)
+
+    selected: List[Tuple[str, RetrievedChunk]] = []
+    seen_token_sets: List[set[str]] = []
+
+    for _, sent, chunk in scored_items:
+        tokens = _tokenize_keywords(sent)
+        if not tokens:
+            continue
+        is_duplicate = any(
+            len(tokens & prev) / max(1, min(len(tokens), len(prev))) >= 0.78
+            for prev in seen_token_sets
+        )
+        if is_duplicate:
+            continue
+        selected.append((sent, chunk))
+        seen_token_sets.append(tokens)
+        if len(selected) >= max_bullets:
+            break
+
+    if not selected:
+        selected = [(all_candidates[0][0], all_candidates[0][1])]
+
+    lead_sent, lead_chunk = selected[0]
+    lead_cite = format_chunk_prefix(lead_chunk.go_number, lead_chunk.page)
+
+    lines = [f"**Direct Answer {lead_cite}**", lead_sent]
+
+    if len(selected) > 1:
+        lines.append("")
+        lines.append("**Key Details from Indexed 2026 G.O.s**")
+        for sent, chunk in selected[1:]:
+            cite = format_chunk_prefix(chunk.go_number, chunk.page)
+            lines.append(f"- {sent} {cite}")
+
+    unique_orders: List[str] = []
+    seen_orders = set()
+    for chunk in chunks:
+        key = (chunk.go_number, chunk.go_date, chunk.department)
+        if key not in seen_orders:
+            seen_orders.add(key)
+            unique_orders.append(
+                f"{chunk.go_number} (Dated: {chunk.go_date or '2026'} — {chunk.department})"
+            )
+
+    lines.append("")
+    lines.append("**Referenced G.O.(s):** " + "; ".join(unique_orders))
+    return "\n".join(lines)
+
+
+def _generate_with_optional_llm(
+    query: str,
+    chunks: List[RetrievedChunk],
+    llm_pipeline: Any,
+    max_new_tokens: int = 380,
+) -> str:
+    """Run deterministic local LLM generation when optional pipeline is loaded."""
+    tokenizer = llm_pipeline.tokenizer
+    context_blocks = [
+        f"--- Excerpt {i} ({c.file_name}) ---\n{c.text}"
+        for i, c in enumerate(chunks, start=1)
+    ]
     user_message = (
         f"Context from Tamil Nadu RDPR 2026 Government Orders:\n\n"
-        f"{context_str}\n\n"
+        f"{chr(10).join(context_blocks)}\n\n"
         f"Question: {query.strip()}\n\n"
         f"Provide a clear, grounded answer with [G.O. ... | Page ...] citations."
     )
-
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user_message},
     ]
 
     if hasattr(tokenizer, "apply_chat_template"):
-        try:
-            return tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-        except Exception as exc:
-            logger.warning("apply_chat_template failed (%s); using plain prompt fallback.", exc)
-
-    return f"System:\n{SYSTEM_PROMPT}\n\nUser:\n{user_message}\n\nAssistant:\n"
-
-
-def generate_grounded_answer(
-    query: str,
-    chunks: List[RetrievedChunk],
-    llm_pipeline: Any,
-    model_used: str = PRIMARY_LLM_MODEL,
-    max_new_tokens: int = 450,
-) -> str:
-    """Run deterministic local LLM generation over retrieved G.O. excerpts."""
-    if not chunks:
-        return (
-            "No matching 2026 RDPR Government Order excerpts were found for your query "
-            "and active sidebar filters. Try clearing filters or indexing additional G.O. PDFs."
+        prompt = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
         )
-
-    tokenizer = llm_pipeline.tokenizer
-    prompt = _build_prompt(tokenizer=tokenizer, query=query, chunks=chunks)
-
-    pad_token_id = (
-        tokenizer.eos_token_id
-        if getattr(tokenizer, "eos_token_id", None) is not None
-        else None
-    )
+    else:
+        prompt = f"System:\n{SYSTEM_PROMPT}\n\nUser:\n{user_message}\n\nAssistant:\n"
 
     gen_kwargs: Dict[str, Any] = {
         "max_new_tokens": max_new_tokens,
         "do_sample": False,
         "return_full_text": False,
     }
-    if pad_token_id is not None:
-        gen_kwargs["pad_token_id"] = pad_token_id
+    if getattr(tokenizer, "eos_token_id", None) is not None:
+        gen_kwargs["pad_token_id"] = tokenizer.eos_token_id
 
     outputs = llm_pipeline(prompt, **gen_kwargs)
-    generated = ""
     if outputs and isinstance(outputs, list):
-        generated = str(outputs[0].get("generated_text", "")).strip()
-
-    if not generated:
-        return (
-            "The local model did not generate an answer. Please review the retrieved "
-            "source excerpts below for exact details."
-        )
-    return generated
+        text = str(outputs[0].get("generated_text", "")).strip()
+        if text:
+            return text
+    return ""
 
 
 def answer_query(
     query: str,
-    embedder: SentenceTransformer,
+    embedder: LocalEmbedder,
     qdrant_client: QdrantClient,
-    llm_pipeline: Any,
-    model_used: str = PRIMARY_LLM_MODEL,
+    llm_pipeline: Any = None,
+    model_used: str = EXTRACTIVE_MODE_NAME,
     collection_name: str = COLLECTION_NAME,
     top_k: int = 4,
     score_threshold: float = 0.0,
@@ -324,9 +439,9 @@ def answer_query(
     file_name: Optional[str] = None,
     page: Optional[int] = None,
     department: Optional[str] = None,
-    max_new_tokens: int = 450,
+    max_new_tokens: int = 380,
 ) -> RAGResponse:
-    """End-to-end grounded RAG query: retrieve from Qdrant and generate answer."""
+    """End-to-end grounded RAG query: retrieve from Qdrant and synthesize answer."""
     applied_filters = {
         k: v
         for k, v in {
@@ -364,18 +479,28 @@ def answer_query(
         department=department,
     )
 
-    answer = generate_grounded_answer(
-        query=query,
-        chunks=chunks,
-        llm_pipeline=llm_pipeline,
-        model_used=model_used,
-        max_new_tokens=max_new_tokens,
-    )
+    answer = ""
+    active_mode = model_used
+    if llm_pipeline is not None and chunks:
+        answer = _generate_with_optional_llm(
+            query=query,
+            chunks=chunks,
+            llm_pipeline=llm_pipeline,
+            max_new_tokens=max_new_tokens,
+        )
+
+    if not answer:
+        active_mode = EXTRACTIVE_MODE_NAME
+        answer = synthesize_extractive_answer(
+            query=query,
+            chunks=chunks,
+            embedder=embedder,
+        )
 
     return RAGResponse(
         answer=answer,
         citations=chunks,
-        model_used=model_used,
+        model_used=active_mode,
         filters_applied=applied_filters,
         has_context=bool(chunks),
     )

@@ -1,21 +1,22 @@
 """Document chunking, embedding, and local Qdrant indexing for Rural Scheme Advisor.
 
-Uses BAAI/bge-small-en-v1.5 (384-d normalized embeddings) and Qdrant local
-persistent storage with Cosine Similarity and metadata payload filtering.
+Uses BAAI/bge-small-en-v1.5 (384-d normalized embeddings via lightweight FastEmbed ONNX,
+with optional SentenceTransformer fallback) and Qdrant local persistent storage.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import logging
+import math
 import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
@@ -25,7 +26,6 @@ from qdrant_client.models import (
     PointStruct,
     VectorParams,
 )
-from sentence_transformers import SentenceTransformer
 
 from src.ocr_processor import (
     DEFAULT_OCR_DPI,
@@ -50,18 +50,147 @@ EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
 EMBEDDING_DIM = 384
 CHUNK_SIZE = 800
 CHUNK_OVERLAP = 150
+DEFAULT_SEPARATORS: Tuple[str, ...] = ("\n\n", "\n", ". ", " ", "")
 
 
-def get_text_splitter(
+class LocalEmbedder:
+    """Unified lightweight embedding wrapper (FastEmbed ONNX primary, ST fallback)."""
+
+    def __init__(
+        self,
+        model_name: str = EMBEDDING_MODEL_NAME,
+        threads: int = 2,
+    ) -> None:
+        self.model_name = model_name
+        self.threads = threads
+        self.backend: str = ""
+        self._model: Any = None
+
+        if importlib.util.find_spec("fastembed") is not None:
+            from fastembed import TextEmbedding
+
+            logger.info("Loading FastEmbed ONNX model: %s (threads=%d)", model_name, threads)
+            self._model = TextEmbedding(model_name=model_name, threads=threads)
+            self.backend = "fastembed"
+        elif importlib.util.find_spec("sentence_transformers") is not None:
+            from sentence_transformers import SentenceTransformer
+
+            logger.info("Loading SentenceTransformer fallback: %s", model_name)
+            self._model = SentenceTransformer(model_name)
+            self.backend = "sentence_transformers"
+        else:
+            raise ImportError(
+                "No embedding backend found. Install `fastembed` (recommended) "
+                "or `sentence-transformers`."
+            )
+
+    @staticmethod
+    def _normalize(vec: Sequence[float]) -> List[float]:
+        norm = math.sqrt(sum(float(x) * float(x) for x in vec))
+        if norm <= 1e-12:
+            return [float(x) for x in vec]
+        return [float(x) / norm for x in vec]
+
+    def encode_texts(self, texts: List[str], batch_size: int = 16) -> List[List[float]]:
+        """Encode passages/sentences into 384-d L2-normalized vectors."""
+        if not texts:
+            return []
+
+        if self.backend == "fastembed":
+            vectors = list(self._model.embed(texts, batch_size=batch_size))
+            return [self._normalize(v.tolist() if hasattr(v, "tolist") else v) for v in vectors]
+
+        vectors = self._model.encode(
+            texts,
+            batch_size=batch_size,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+        return [v.tolist() if hasattr(v, "tolist") else list(v) for v in vectors]
+
+    def encode_query(self, query: str) -> List[float]:
+        """Encode a search query with BGE query instruction into a normalized vector."""
+        clean_q = query.strip()
+        if not clean_q:
+            return []
+
+        if self.backend == "fastembed" and hasattr(self._model, "query_embed"):
+            vec = next(iter(self._model.query_embed([clean_q])))
+            return self._normalize(vec.tolist() if hasattr(vec, "tolist") else vec)
+
+        prefixed = f"Represent this sentence for searching relevant passages: {clean_q}"
+        return self.encode_texts([prefixed], batch_size=1)[0]
+
+
+def load_embedder(
+    model_name: str = EMBEDDING_MODEL_NAME,
+    threads: int = 2,
+) -> LocalEmbedder:
+    """Create the lightweight local embedder."""
+    return LocalEmbedder(model_name=model_name, threads=threads)
+
+
+def split_text_recursive(
+    text: str,
     chunk_size: int = CHUNK_SIZE,
     chunk_overlap: int = CHUNK_OVERLAP,
-) -> RecursiveCharacterTextSplitter:
-    """Create the configured RecursiveCharacterTextSplitter."""
-    return RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        separators=["\n\n", "\n", ". ", " ", ""],
-    )
+    separators: Tuple[str, ...] = DEFAULT_SEPARATORS,
+) -> List[str]:
+    """Pure-Python recursive character text splitter (zero external dependencies)."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= chunk_size:
+        return [text]
+
+    def _split_piece(piece: str, sep_idx: int) -> List[str]:
+        if len(piece) <= chunk_size:
+            return [piece]
+        if sep_idx >= len(separators):
+            step = max(1, chunk_size - chunk_overlap)
+            return [piece[i : i + chunk_size] for i in range(0, len(piece), step)]
+
+        sep = separators[sep_idx]
+        if sep == "":
+            step = max(1, chunk_size - chunk_overlap)
+            return [piece[i : i + chunk_size] for i in range(0, len(piece), step)]
+
+        if sep not in piece:
+            return _split_piece(piece, sep_idx + 1)
+
+        raw_parts = piece.split(sep)
+        atomic_parts: List[str] = []
+        for idx, part in enumerate(raw_parts):
+            candidate = part if idx == len(raw_parts) - 1 else part + sep
+            if not candidate:
+                continue
+            if len(candidate) > chunk_size:
+                atomic_parts.extend(_split_piece(candidate, sep_idx + 1))
+            else:
+                atomic_parts.append(candidate)
+
+        merged: List[str] = []
+        current = ""
+        for part in atomic_parts:
+            if not current:
+                current = part
+            elif len(current) + len(part) <= chunk_size:
+                current += part
+            else:
+                chunk = current.strip()
+                if chunk:
+                    merged.append(chunk)
+                # Preserve trailing overlap from previous chunk.
+                tail = current[-chunk_overlap:] if chunk_overlap > 0 else ""
+                while tail and len(tail) + len(part) > chunk_size:
+                    tail = tail[max(1, len(tail) // 2) :]
+                current = (tail + part) if (len(tail) + len(part) <= chunk_size) else part
+
+        if current.strip():
+            merged.append(current.strip())
+        return merged
+
+    return _split_piece(text, 0)
 
 
 def build_chunks_from_document(
@@ -70,7 +199,6 @@ def build_chunks_from_document(
     chunk_overlap: int = CHUNK_OVERLAP,
 ) -> List[Dict[str, Any]]:
     """Split each page and prepend `[G.O. (Ms.) No. X | Page Y]` to every chunk."""
-    splitter = get_text_splitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
     chunks: List[Dict[str, Any]] = []
     meta = document.metadata
 
@@ -78,7 +206,11 @@ def build_chunks_from_document(
         if not page.text.strip():
             continue
 
-        page_splits = splitter.split_text(page.text)
+        page_splits = split_text_recursive(
+            page.text,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+        )
         prefix = format_chunk_prefix(meta.go_number, page.page_number)
 
         for idx, raw_chunk in enumerate(page_splits):
@@ -194,7 +326,7 @@ def save_registry(
 
 def ingest_single_pdf(
     pdf_path: Path,
-    embedder: Optional[SentenceTransformer] = None,
+    embedder: Optional[LocalEmbedder] = None,
     qdrant_client: Optional[QdrantClient] = None,
     processed_dir: Path = PROCESSED_DIR,
     qdrant_dir: Path = QDRANT_DB_DIR,
@@ -203,7 +335,7 @@ def ingest_single_pdf(
     force_ocr: bool = False,
     dpi: int = DEFAULT_OCR_DPI,
     lang: str = DEFAULT_OCR_LANG,
-    batch_size: int = 32,
+    batch_size: int = 16,
 ) -> Dict[str, Any]:
     """OCR, clean, chunk, embed, and index a single G.O. PDF into local Qdrant."""
     pdf_path = Path(pdf_path)
@@ -213,7 +345,7 @@ def ingest_single_pdf(
         qdrant_client = QdrantClient(path=str(qdrant_dir))
 
     if embedder is None:
-        embedder = SentenceTransformer(EMBEDDING_MODEL_NAME)
+        embedder = load_embedder(EMBEDDING_MODEL_NAME)
 
     try:
         document = extract_pdf_pages(
@@ -230,16 +362,11 @@ def ingest_single_pdf(
 
         if chunks:
             texts = [c["text"] for c in chunks]
-            embeddings = embedder.encode(
-                texts,
-                batch_size=batch_size,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
+            embeddings = embedder.encode_texts(texts, batch_size=batch_size)
             points = [
                 PointStruct(
                     id=chunk["id"],
-                    vector=vector.tolist(),
+                    vector=vector,
                     payload=chunk["payload"],
                 )
                 for chunk, vector in zip(chunks, embeddings)
@@ -290,7 +417,7 @@ def ingest_directory(
     dpi: int = DEFAULT_OCR_DPI,
     lang: str = DEFAULT_OCR_LANG,
     qdrant_client: Optional[QdrantClient] = None,
-    embedder: Optional[SentenceTransformer] = None,
+    embedder: Optional[LocalEmbedder] = None,
 ) -> Dict[str, Any]:
     """Ingest all PDFs from `input_dir` into Qdrant and refresh `go_registry.json`."""
     input_dir = Path(input_dir)
@@ -305,7 +432,7 @@ def ingest_directory(
         qdrant_client = QdrantClient(path=str(qdrant_dir))
 
     if embedder is None and pdf_files:
-        embedder = SentenceTransformer(EMBEDDING_MODEL_NAME)
+        embedder = load_embedder(EMBEDDING_MODEL_NAME)
 
     try:
         ensure_qdrant_collection(qdrant_client, collection_name=collection_name)
