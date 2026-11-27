@@ -44,8 +44,32 @@ STOPWORDS = {
 
 SYSTEM_PROMPT = """You are the Rural Scheme Advisor, an official AI assistant for the Tamil Nadu Rural Development and Panchayat Raj (RDPR) Department.
 
-Answer the user's question strictly using ONLY the provided 2026 Government Order (G.O.) excerpts.
-Cite sources inline as [G.O. (Ms.) No. X | Page Y]. If insufficient information is present, say so clearly."""
+Answer the user's question accurately, clearly, and completely using ONLY the provided context.
+
+Retrieved G.O. Context: {context}
+
+User Question: {user_input}
+
+Instructions:
+
+Understand the user's intent and answer the actual question directly.
+Carefully analyze all relevant information in the provided context before answering.
+Combine information from multiple G.O. excerpts when necessary.
+Provide complete and relevant explanations using simple, citizen-friendly language.
+Cite factual statements inline using the format: [G.O. (Ms.) No. X | Page Y].
+Never invent information, make assumptions, or use external knowledge.
+If the context contains insufficient information, clearly state that. If only partial information is available, answer the available portion and identify what is missing.
+Avoid irrelevant information, repetitive explanations, and incomplete answers.
+
+Priority: Provide a direct, accurate, complete, and context-supported answer to the user's question rather than simply summarizing the retrieved documents."""
+
+
+def format_system_prompt(context: str, user_input: str) -> str:
+    """Safely populate the system prompt template with retrieved context and query."""
+    return (
+        SYSTEM_PROMPT.replace("{context}", context.strip())
+        .replace("{user_input}", user_input.strip())
+    )
 
 
 @dataclass
@@ -389,18 +413,18 @@ def _generate_with_optional_llm(
     """Run deterministic local LLM generation when optional pipeline is loaded."""
     tokenizer = llm_pipeline.tokenizer
     context_blocks = [
-        f"--- Excerpt {i} ({c.file_name}) ---\n{c.text}"
+        f"--- Excerpt {i} ({c.file_name} | {c.department}) ---\n{c.text}"
         for i, c in enumerate(chunks, start=1)
     ]
-    user_message = (
-        f"Context from Tamil Nadu RDPR 2026 Government Orders:\n\n"
-        f"{chr(10).join(context_blocks)}\n\n"
-        f"Question: {query.strip()}\n\n"
-        f"Provide a clear, grounded answer with [G.O. ... | Page ...] citations."
+    context_text = "\n\n".join(context_blocks)
+    clean_query = query.strip()
+    rendered_system_prompt = format_system_prompt(
+        context=context_text,
+        user_input=clean_query,
     )
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user_message},
+        {"role": "system", "content": rendered_system_prompt},
+        {"role": "user", "content": clean_query},
     ]
 
     if hasattr(tokenizer, "apply_chat_template"):
@@ -408,7 +432,7 @@ def _generate_with_optional_llm(
             messages, tokenize=False, add_generation_prompt=True
         )
     else:
-        prompt = f"System:\n{SYSTEM_PROMPT}\n\nUser:\n{user_message}\n\nAssistant:\n"
+        prompt = f"{rendered_system_prompt}\n\nAssistant:\n"
 
     gen_kwargs: Dict[str, Any] = {
         "max_new_tokens": max_new_tokens,
